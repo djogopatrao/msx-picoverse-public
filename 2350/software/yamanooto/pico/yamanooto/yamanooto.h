@@ -100,6 +100,7 @@
 
 // Config record 'type' byte flags (see the PC tool)
 #define YAMA_MSX_MUSIC_FLAG    0x20u   // Enable the expanded slot + FM-PAC (YM2413); off = plain slot
+#define YAMA_SAVE_BY_NAME_FLAG 0x40u   // Gravações ligadas ao nome da ROM, não ao conteúdo
 
 // -----------------------
 // Yamanooto register interface (memory mapped, 0x7FFC-0x7FFF, NOT mirrored)

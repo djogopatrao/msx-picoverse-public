@@ -49,6 +49,7 @@
 #include "pico/multicore.h"
 #include "hardware/clocks.h"
 #include "hardware/dma.h"
+#include "hardware/uart.h"
 #include "hardware/flash.h"
 #include "hardware/pio.h"
 #include "hardware/sync.h"
@@ -62,6 +63,49 @@
 #include "emu2149.h"
 #include "emu2413.h"
 #include "msx_bus.pio.h"
+
+// Portas de rede (ver rede.h)
+#define REDE_NA_RAM(nome) __not_in_flash_func(nome)
+#define REDE_BARREIRA() __dmb()
+#define REDE_AGORA() (timer_hw->timerawl)
+#include "rede.h"
+static rede_t rede;
+
+// Serial do módulo WiFi, com DMA nos dois sentidos: a recepção continua mesmo com
+// o núcleo 1 parado durante uma gravação na flash.
+#define ESP_UART    uart1
+#define ESP_BAUD    859372u
+#define ESP_PIN_TX  38u
+#define ESP_PIN_RX  39u
+#define ESP_ANEL_BITS 10u
+static uint8_t esp_anel[1u << ESP_ANEL_BITS] __attribute__((aligned(1u << ESP_ANEL_BITS)));
+static uint32_t esp_anel_i;
+static int esp_dma_rx = -1, esp_dma_tx = -1;
+
+static inline void __not_in_flash_func(esp_hw_enviar)(const uint8_t *p, uint32_t n)
+{
+    dma_hw->ch[esp_dma_tx].read_addr = (uintptr_t)p;
+    dma_hw->ch[esp_dma_tx].al1_transfer_count_trig = n;
+}
+static inline bool __not_in_flash_func(esp_hw_enviando)(void)
+{
+    return (dma_hw->ch[esp_dma_tx].al1_ctrl & DMA_CH0_CTRL_TRIG_BUSY_BITS) != 0u;
+}
+static inline bool __not_in_flash_func(esp_hw_ler)(uint8_t *b)
+{
+    uint32_t fim = dma_hw->ch[esp_dma_rx].write_addr - (uintptr_t)esp_anel;
+    if (((fim ^ esp_anel_i) & (sizeof esp_anel - 1u)) == 0u)
+        return false;
+    *b = *(volatile uint8_t *)&esp_anel[esp_anel_i++ & (sizeof esp_anel - 1u)];
+    return true;
+}
+#define ESP_HW_ENVIAR(p, n) esp_hw_enviar(p, n)
+#define ESP_HW_ENVIANDO()   esp_hw_enviando()
+#define ESP_HW_LER(b)       esp_hw_ler(b)
+#include "esp.h"
+static esp_t esp;
+#define REDE_SM_ESCRITA 3u              // PIO1 SM3
+#define REDE_DESLIGADA  0xFFFFFFFFu     // nenhum A1..A7 coincide
 
 #ifndef YAMANOOTO_FMVOICE_TRACE
 #define YAMANOOTO_FMVOICE_TRACE 0
@@ -86,12 +130,10 @@ static msx_pio_bus_t msx_bus;
 static bool msx_bus_programs_loaded = false;
 
 typedef struct {
-    PIO pio_read;
     PIO pio_write;
-    uint sm_io_read;
     uint sm_io_write;
-    uint offset_io_read;
     uint offset_io_write;
+    uint offset_net_write;
 } msx_pio_io_bus_t;
 
 static msx_pio_io_bus_t msx_io_bus;
@@ -132,9 +174,15 @@ static void debug_trace(const char *fmt, ...)
 static uint32_t active_rom_size = 0;         // ROM image size in bytes
 static const uint8_t *rom_base = NULL;       // Start of the raw ROM image in flash
 
-// The board's PSRAM holds the mutable S29GL064 image. A compact journal in
-// the unused upper 4 MB of the board's 16 MB flash makes programmed pages and
-// erased sectors survive power cycles without modifying the XIP firmware/ROM.
+// A PSRAM guarda a imagem alterável da S29GL064. Um diário nos 4 MiB de cima da
+// flash da placa faz as páginas gravadas e os setores apagados sobreviverem ao
+// desligar, sem mexer no firmware nem na ROM.
+//
+// O diário tem duas metades. Cada uma começa por um cabeçalho com o dono (a
+// assinatura) e a geração, e segue com um registro de 512 bytes por página gravada
+// ou setor apagado. Vale a metade do dono atual com a maior geração. Quando ela
+// enche, as páginas ainda válidas vão para a outra, cujo cabeçalho só é gravado no
+// fim: se a energia cair antes, a metade antiga continua valendo.
 #define YAMA_FLASH_SIZE             (8u * 1024u * 1024u)
 #define YAMA_PSRAM_BASE             0x11000000u
 #define YAMA_SAVE_STORAGE_SIZE      (4u * 1024u * 1024u)
@@ -143,7 +191,17 @@ static const uint8_t *rom_base = NULL;       // Start of the raw ROM image in fl
 #define YAMA_SAVE_PAGE_SIZE         256u
 #define YAMA_FLASH_PAGE_COUNT       (YAMA_FLASH_SIZE / YAMA_SAVE_PAGE_SIZE)
 #define YAMA_FLASH_DIRTY_BYTES      (YAMA_FLASH_PAGE_COUNT / 8u)
-#define YAMA_SAVE_MAGIC             0x53414D59u  // "YMAS"
+#define YAMA_SAVE_MAGIC             0x32424D59u  // "YMB2"; a v1.20 usa "YMAS"
+#define YAMA_SAVE_HALF_SIZE         (YAMA_SAVE_STORAGE_SIZE / 2u)
+#define YAMA_SAVE_RECORDS           (YAMA_SAVE_HALF_SIZE / YAMA_SAVE_RECORD_SIZE)
+#define YAMA_SAVE_TYPE_HEADER       4u           // address = geração
+#define YAMA_SAVE_NONE              0xFFFFFFFFu
+// Páginas gravadas esperam na PSRAM, para vários bytes virarem um registro só. Vão
+// ao diário quando outra página é gravada ou depois deste tempo sem gravações, de
+// preferência com o MSX parado numa leitura do cartucho: gravar para os dois
+// núcleos por cerca de 1 ms, e assim nenhuma escrita dele se perde.
+#define YAMA_SAVE_WAIT_READ_US      20000u
+#define YAMA_SAVE_WAIT_IDLE_US      250000u
 #define YAMA_SAVE_TYPE_PAGE         1u
 #define YAMA_SAVE_TYPE_ERASE        2u
 #define YAMA_SAVE_TYPE_CHIP_ERASE   3u
@@ -170,6 +228,7 @@ typedef struct __attribute__((packed)) {
     uint32_t address;
     uint8_t type;
     uint8_t reserved[3];
+    uint32_t check;             // do registro inteiro, com este campo em 0
 } yama_save_record_header_t;
 
 typedef struct {
@@ -183,7 +242,12 @@ static uint8_t *flash_image = NULL;
 static uint8_t flash_dirty_pages[YAMA_FLASH_DIRTY_BYTES];
 static yama_flash_state_t flash_state = YAMA_FLASH_READ;
 static uint32_t flash_rom_signature = 0;
-static uint32_t save_record_cursor = 0;
+static uint32_t save_half = 0;               // metade em uso
+static uint32_t save_generation = 0;
+static uint32_t save_record_cursor = 0;      // próximo registro livre nela
+static uint32_t save_pending_page = YAMA_SAVE_NONE;
+static uint32_t save_pending_us = 0;
+static bool save_by_name = false;            // ver YAMA_SAVE_BY_NAME_FLAG
 static uint32_t flash_buffer_sector = 0;
 static uint32_t flash_buffer_page = 0;
 static uint8_t flash_buffer_count = 0;
@@ -299,6 +363,24 @@ static inline void __not_in_flash_func(psram_send_direct_cmd)(uint8_t cmd, bool 
     (void)qmi_hw->direct_rx;
 }
 
+// Lê a identificação da PSRAM (9Fh, 3 bytes de endereço): fabricante, KGD, EID.
+// Com o modo direto já ligado e a PSRAM em modo serial, depois do reset.
+static void __no_inline_not_in_flash_func(psram_ler_id)(uint8_t id[3])
+{
+    qmi_hw->direct_csr |= QMI_DIRECT_CSR_ASSERT_CS1N_BITS;
+    for (uint32_t i = 0; i < 7u; ++i)
+    {
+        while ((qmi_hw->direct_csr & QMI_DIRECT_CSR_TXEMPTY_BITS) == 0u) { }
+        qmi_hw->direct_tx = i == 0u ? 0x9Fu : 0u;
+        while ((qmi_hw->direct_csr & QMI_DIRECT_CSR_TXEMPTY_BITS) == 0u) { }
+        while ((qmi_hw->direct_csr & QMI_DIRECT_CSR_BUSY_BITS) != 0u) { }
+        uint8_t b = (uint8_t)qmi_hw->direct_rx;
+        if (i >= 4u)
+            id[i - 4u] = b;
+    }
+    qmi_hw->direct_csr &= ~QMI_DIRECT_CSR_ASSERT_CS1N_BITS;
+}
+
 static bool __no_inline_not_in_flash_func(psram_init)(void)
 {
     gpio_set_function(PIN_PSRAM, GPIO_FUNC_XIP_CS1);
@@ -311,6 +393,8 @@ static bool __no_inline_not_in_flash_func(psram_init)(void)
     psram_delay_cycles(128u);
     psram_send_direct_cmd(0x99u, false);
     psram_delay_cycles(50000u);
+    psram_ler_id(&rede.flash_diag[1]);
+    psram_delay_cycles(128u);
     psram_send_direct_cmd(0x35u, false);
     psram_delay_cycles(128u);
     qmi_hw->direct_csr &= ~(QMI_DIRECT_CSR_ASSERT_CS1N_BITS | QMI_DIRECT_CSR_EN_BITS);
@@ -337,6 +421,7 @@ static bool __no_inline_not_in_flash_func(psram_init)(void)
         (QMI_M0_WFMT_ADDR_WIDTH_VALUE_Q << QMI_M0_WFMT_ADDR_WIDTH_LSB) |
         (QMI_M0_WFMT_SUFFIX_WIDTH_VALUE_Q << QMI_M0_WFMT_SUFFIX_WIDTH_LSB) |
         (QMI_M0_WFMT_DUMMY_WIDTH_VALUE_Q << QMI_M0_WFMT_DUMMY_WIDTH_LSB) |
+        // Faltava na v1.20: o dado saía por um pino só e a PSRAM nunca passava no teste.
         (QMI_M0_WFMT_DATA_WIDTH_VALUE_Q << QMI_M0_WFMT_DATA_WIDTH_LSB) |
         (QMI_M0_WFMT_PREFIX_LEN_VALUE_8 << QMI_M0_WFMT_PREFIX_LEN_LSB) |
         (QMI_M0_WFMT_SUFFIX_LEN_VALUE_NONE << QMI_M0_WFMT_SUFFIX_LEN_LSB);
@@ -345,7 +430,11 @@ static bool __no_inline_not_in_flash_func(psram_init)(void)
     restore_interrupts(irq_state);
     volatile uint32_t *test = (volatile uint32_t *)0x15000000u;
     test[0] = 0x12345678u;
-    return test[0] == 0x12345678u;
+    uint32_t lido = test[0];
+    for (uint32_t i = 0; i < 4u; ++i)
+        rede.flash_diag[4u + i] = (uint8_t)(lido >> (8u * i));
+    rede.flash_diag[0] = lido == 0x12345678u;
+    return lido == 0x12345678u;
 }
 
 static void __no_inline_not_in_flash_func(yama_flash_storage_callback)(void *param)
@@ -359,18 +448,52 @@ static void __no_inline_not_in_flash_func(yama_flash_storage_callback)(void *par
 
 static bool yama_flash_storage_execute(yama_flash_storage_op_t *op, uint32_t timeout_ms)
 {
-    return flash_safe_execute(yama_flash_storage_callback, op, timeout_ms) == PICO_OK;
+    uint32_t inicio = time_us_32();
+    bool certo = flash_safe_execute(yama_flash_storage_callback, op, timeout_ms) == PICO_OK;
+    uint8_t *conta = &rede.flash_diag[certo ? 8 : 9];
+    if (*conta != 0xFFu)
+        ++*conta;
+    if (op->erase)
+    {
+        uint32_t ms = (time_us_32() - inicio) / 1000u + 1u;
+        rede.flash_diag[12] = (uint8_t)ms;
+        rede.flash_diag[13] = (uint8_t)(ms >> 8);
+    }
+    return certo;
 }
 
+static uint32_t yama_hash(uint32_t hash, const uint8_t *data, uint32_t size)
+{
+    for (uint32_t index = 0; index < size; ++index)
+        hash = (hash ^ data[index]) * 16777619u;
+    return hash;
+}
+
+// Dono do diário: o conteúdo da ROM ou, com YAMA_SAVE_BY_NAME_FLAG, só o nome dela,
+// para as gravações passarem de uma versão do jogo para a outra.
 static uint32_t yama_rom_signature(void)
 {
-    uint32_t hash = 2166136261u;
-    for (uint32_t index = 0; index < active_rom_size; ++index)
-        hash = (hash ^ rom_base[index]) * 16777619u;
-    return hash ^ active_rom_size;
+    if (save_by_name)
+        return ~yama_hash(2166136261u, rom, ROM_NAME_MAX);
+    return yama_hash(2166136261u, rom_base, active_rom_size) ^ active_rom_size;
 }
 
-static bool yama_save_write_record(uint8_t type, uint32_t address)
+static const uint8_t *yama_save_record(uint32_t half, uint32_t index)
+{
+    return (const uint8_t *)(XIP_BASE + YAMA_SAVE_STORAGE_OFFSET + half * YAMA_SAVE_HALF_SIZE +
+                             index * YAMA_SAVE_RECORD_SIZE);
+}
+
+static uint32_t yama_save_check(const uint8_t *record)
+{
+    yama_save_record_header_t header;
+    memcpy(&header, record, sizeof(header));
+    header.check = 0u;
+    uint32_t hash = yama_hash(2166136261u, (const uint8_t *)&header, sizeof(header));
+    return yama_hash(hash, record + sizeof(header), YAMA_SAVE_RECORD_SIZE - sizeof(header));
+}
+
+static bool yama_save_write_at(uint32_t half, uint32_t index, uint8_t type, uint32_t address)
 {
     static uint8_t record[YAMA_SAVE_RECORD_SIZE];
     memset(record, 0xFF, sizeof(record));
@@ -383,17 +506,42 @@ static bool yama_save_write_record(uint8_t type, uint32_t address)
     memcpy(record, &header, sizeof(header));
     if (type == YAMA_SAVE_TYPE_PAGE)
         memcpy(record + YAMA_SAVE_PAGE_SIZE, flash_image + address, YAMA_SAVE_PAGE_SIZE);
+    header.check = yama_save_check(record);
+    memcpy(record, &header, sizeof(header));
 
     yama_flash_storage_op_t op = {
-        .offset = YAMA_SAVE_STORAGE_OFFSET + save_record_cursor * YAMA_SAVE_RECORD_SIZE,
+        .offset = YAMA_SAVE_STORAGE_OFFSET + half * YAMA_SAVE_HALF_SIZE + index * YAMA_SAVE_RECORD_SIZE,
         .data = record,
         .length = sizeof(record),
         .erase = false,
     };
-    if (!yama_flash_storage_execute(&op, 1000u))
-        return false;
-    ++save_record_cursor;
-    return true;
+    return yama_flash_storage_execute(&op, 1000u);
+}
+
+// Cabeçalho íntegro, de qualquer dono.
+static bool yama_save_header(uint32_t half, yama_save_record_header_t *header)
+{
+    const uint8_t *record = yama_save_record(half, 0u);
+    memcpy(header, record, sizeof(*header));
+    return header->magic == YAMA_SAVE_MAGIC && header->type == YAMA_SAVE_TYPE_HEADER &&
+           header->check == yama_save_check(record);
+}
+
+static bool yama_save_clear_half(uint32_t half)
+{
+    const uint32_t *word = (const uint32_t *)yama_save_record(half, 0u);
+    uint32_t index = 0;
+    while (index < YAMA_SAVE_HALF_SIZE / 4u && word[index] == 0xFFFFFFFFu)
+        ++index;
+    if (index == YAMA_SAVE_HALF_SIZE / 4u)
+        return true;                // já em branco: apagar leva segundos
+    yama_flash_storage_op_t erase = {
+        .offset = YAMA_SAVE_STORAGE_OFFSET + half * YAMA_SAVE_HALF_SIZE,
+        .data = NULL,
+        .length = YAMA_SAVE_HALF_SIZE,
+        .erase = true,
+    };
+    return yama_flash_storage_execute(&erase, 10000u);
 }
 
 static bool yama_flash_page_differs_from_initial(uint32_t page)
@@ -412,41 +560,66 @@ static bool yama_flash_page_differs_from_initial(uint32_t page)
     return false;
 }
 
-static bool yama_save_compact(void)
+// Passa as páginas válidas para a metade "half" e, com tudo gravado, a põe em uso.
+static bool yama_save_start_half(uint32_t half, uint32_t generation)
 {
-    const uint32_t record_count = YAMA_SAVE_STORAGE_SIZE / YAMA_SAVE_RECORD_SIZE;
     uint32_t changed_pages = 0;
     for (uint32_t page = 0; page < YAMA_FLASH_SIZE; page += YAMA_SAVE_PAGE_SIZE)
     {
-        if (yama_flash_page_differs_from_initial(page) && ++changed_pages > record_count)
+        // Sobra pelo menos um registro para a próxima gravação.
+        if (yama_flash_page_differs_from_initial(page) && ++changed_pages > YAMA_SAVE_RECORDS - 2u)
             return false;
     }
-
-    yama_flash_storage_op_t erase = {
-        .offset = YAMA_SAVE_STORAGE_OFFSET,
-        .data = NULL,
-        .length = YAMA_SAVE_STORAGE_SIZE,
-        .erase = true,
-    };
-    if (!yama_flash_storage_execute(&erase, 10000u))
+    if (!yama_save_clear_half(half))
         return false;
 
-    save_record_cursor = 0;
+    uint32_t cursor = 1u;
     for (uint32_t page = 0; page < YAMA_FLASH_SIZE; page += YAMA_SAVE_PAGE_SIZE)
     {
         if (yama_flash_page_differs_from_initial(page) &&
-            !yama_save_write_record(YAMA_SAVE_TYPE_PAGE, page))
+            !yama_save_write_at(half, cursor++, YAMA_SAVE_TYPE_PAGE, page))
             return false;
     }
+    if (!yama_save_write_at(half, 0u, YAMA_SAVE_TYPE_HEADER, generation))
+        return false;
+    save_half = half;
+    save_generation = generation;
+    save_record_cursor = cursor;
     return true;
 }
 
 static bool yama_save_append(uint8_t type, uint32_t address)
 {
-    const uint32_t record_count = YAMA_SAVE_STORAGE_SIZE / YAMA_SAVE_RECORD_SIZE;
-    if (save_record_cursor >= record_count && !yama_save_compact())
+    if (save_record_cursor >= YAMA_SAVE_RECORDS &&
+        !yama_save_start_half(save_half ^ 1u, save_generation + 1u))
         return false;
-    return yama_save_write_record(type, address);
+    // Mesmo se falhar, o registro pode ter ficado pela metade: não o reutiliza.
+    return yama_save_write_at(save_half, save_record_cursor++, type, address);
+}
+
+static void yama_save_flush(void)
+{
+    uint32_t page = save_pending_page;
+    if (page == YAMA_SAVE_NONE)
+        return;
+    save_pending_page = YAMA_SAVE_NONE;
+    (void)yama_save_append(YAMA_SAVE_TYPE_PAGE, page);
+}
+
+static void __not_in_flash_func(yama_save_page_changed)(uint32_t page)
+{
+    if (page != save_pending_page)
+        yama_save_flush();
+    save_pending_page = page;
+    save_pending_us = time_us_32();
+}
+
+// "parado": o MSX espera, em /WAIT, a resposta de uma leitura.
+static inline void __not_in_flash_func(yama_save_service)(bool parado)
+{
+    if (save_pending_page != YAMA_SAVE_NONE &&
+        time_us_32() - save_pending_us >= (parado ? YAMA_SAVE_WAIT_READ_US : YAMA_SAVE_WAIT_IDLE_US))
+        yama_save_flush();
 }
 
 static uint32_t yama_flash_sector_start(uint32_t address)
@@ -459,54 +632,79 @@ static uint32_t yama_flash_sector_size(uint32_t address)
     return address < 0x10000u ? 0x2000u : 0x10000u;
 }
 
+static void yama_save_restore_erased(uint32_t address, uint32_t size)
+{
+    // Com o diário ligado ao nome, a ROM pode ser outra versão: o que ficou dentro
+    // da área dela não volta, para não cobrir o código novo.
+    if (save_by_name && address < active_rom_size)
+    {
+        uint32_t skip = active_rom_size - address;
+        skip = (skip + YAMA_SAVE_PAGE_SIZE - 1u) & ~(YAMA_SAVE_PAGE_SIZE - 1u);
+        if (skip >= size)
+            return;
+        address += skip;
+        size -= skip;
+    }
+    memset(flash_image + address, 0xFF, size);
+    yama_flash_mark_dirty_range(address, size);
+}
+
 static void yama_save_restore(void)
 {
-    const uint32_t record_count = YAMA_SAVE_STORAGE_SIZE / YAMA_SAVE_RECORD_SIZE;
-    const uint8_t *storage = (const uint8_t *)(XIP_BASE + YAMA_SAVE_STORAGE_OFFSET);
-    bool has_foreign_records = false;
-    save_record_cursor = 0;
-    for (; save_record_cursor < record_count; ++save_record_cursor)
+    yama_save_record_header_t header[2];
+    bool valid[2], mine[2];
+    save_pending_page = YAMA_SAVE_NONE;
+    for (uint32_t half = 0; half < 2u; ++half)
     {
-        const yama_save_record_header_t *header = (const yama_save_record_header_t *)(storage + save_record_cursor * YAMA_SAVE_RECORD_SIZE);
-        if (header->magic == 0xFFFFFFFFu)
+        valid[half] = yama_save_header(half, &header[half]);
+        mine[half] = valid[half] && header[half].rom_signature == flash_rom_signature;
+    }
+    bool second_newer = (int32_t)(header[1].address - header[0].address) > 0;
+
+    if (!mine[0] && !mine[1])
+    {
+        // Primeira vez deste jogo. Usa uma metade sem dono ou, se não houver, a
+        // mais antiga: as gravações do outro jogo ficam na que sobrar.
+        uint32_t half = !valid[0] ? 0u : !valid[1] ? 1u : second_newer ? 0u : 1u;
+        uint32_t generation = valid[half ^ 1u] ? header[half ^ 1u].address + 1u : 1u;
+        save_record_cursor = YAMA_SAVE_RECORDS;     // se falhar, tenta de novo ao gravar
+        save_half = half ^ 1u;
+        save_generation = generation - 1u;
+        (void)yama_save_start_half(half, generation);
+        return;
+    }
+
+    save_half = mine[0] && !(mine[1] && second_newer) ? 0u : 1u;
+    save_generation = header[save_half].address;
+    // A geração vale para os dois donos, para se saber qual metade é a mais antiga.
+    if (valid[save_half ^ 1u] && (int32_t)(header[save_half ^ 1u].address - save_generation) > 0)
+        save_generation = header[save_half ^ 1u].address;
+    for (save_record_cursor = 1u; save_record_cursor < YAMA_SAVE_RECORDS; ++save_record_cursor)
+    {
+        const uint8_t *record = yama_save_record(save_half, save_record_cursor);
+        yama_save_record_header_t entry;
+        memcpy(&entry, record, sizeof(entry));
+        if (entry.magic == 0xFFFFFFFFu)
             break;
-        if (header->magic != YAMA_SAVE_MAGIC || header->rom_signature != flash_rom_signature)
-        {
-            has_foreign_records = true;
-            break;
-        }
-        if (header->address >= YAMA_FLASH_SIZE)
+        // Um registro interrompido por falta de energia é ignorado.
+        if (entry.magic != YAMA_SAVE_MAGIC || entry.rom_signature != flash_rom_signature ||
+            entry.address >= YAMA_FLASH_SIZE || entry.check != yama_save_check(record))
             continue;
-        if (header->type == YAMA_SAVE_TYPE_ERASE)
+        if (entry.type == YAMA_SAVE_TYPE_ERASE)
+            yama_save_restore_erased(yama_flash_sector_start(entry.address),
+                                     yama_flash_sector_size(entry.address));
+        else if (entry.type == YAMA_SAVE_TYPE_CHIP_ERASE)
+            yama_save_restore_erased(0u, YAMA_FLASH_SIZE);
+        else if (entry.type == YAMA_SAVE_TYPE_PAGE && (entry.address & (YAMA_SAVE_PAGE_SIZE - 1u)) == 0u &&
+                 !(save_by_name && entry.address < active_rom_size))
         {
-            memset(flash_image + yama_flash_sector_start(header->address), 0xFF,
-                   yama_flash_sector_size(header->address));
-            yama_flash_mark_dirty_range(yama_flash_sector_start(header->address),
-                                        yama_flash_sector_size(header->address));
-        }
-        else if (header->type == YAMA_SAVE_TYPE_CHIP_ERASE)
-        {
-            memset(flash_image, 0xFF, YAMA_FLASH_SIZE);
-            memset(flash_dirty_pages, 0xFF, sizeof(flash_dirty_pages));
-        }
-        else if (header->type == YAMA_SAVE_TYPE_PAGE && header->address <= YAMA_FLASH_SIZE - YAMA_SAVE_PAGE_SIZE)
-        {
-            memcpy(flash_image + header->address, storage + save_record_cursor * YAMA_SAVE_RECORD_SIZE + YAMA_SAVE_PAGE_SIZE,
-                   YAMA_SAVE_PAGE_SIZE);
-            yama_flash_page_set_dirty(header->address / YAMA_SAVE_PAGE_SIZE);
+            memcpy(flash_image + entry.address, record + YAMA_SAVE_PAGE_SIZE, YAMA_SAVE_PAGE_SIZE);
+            yama_flash_page_set_dirty(entry.address / YAMA_SAVE_PAGE_SIZE);
         }
     }
-    if (has_foreign_records)
-    {
-        yama_flash_storage_op_t op = {
-            .offset = YAMA_SAVE_STORAGE_OFFSET,
-            .data = NULL,
-            .length = YAMA_SAVE_STORAGE_SIZE,
-            .erase = true,
-        };
-        if (yama_flash_storage_execute(&op, 10000u))
-            save_record_cursor = 0;
-    }
+    // Passou de 3/4: abre espaço agora, para não parar o MSX no meio do jogo.
+    if (save_record_cursor > YAMA_SAVE_RECORDS / 4u * 3u)
+        (void)yama_save_start_half(save_half ^ 1u, save_generation + 1u);
 }
 
 static bool yama_flash_init(void)
@@ -515,15 +713,22 @@ static bool yama_flash_init(void)
         return false;
     flash_image = (uint8_t *)YAMA_PSRAM_BASE;
     memset(flash_dirty_pages, 0, sizeof(flash_dirty_pages));
+    save_by_name = (rom[ROM_NAME_MAX] & YAMA_SAVE_BY_NAME_FLAG) != 0u;
     flash_rom_signature = yama_rom_signature();
     yama_save_restore();
+    rede.flash_diag[8] = 0u;        // daqui em diante, só gravações pedidas pelo MSX
+    rede.flash_diag[10] = (uint8_t)save_half;
+    rede.flash_diag[11] = (uint8_t)save_generation;
+    rede.flash_diag[14] = (uint8_t)save_record_cursor;
+    rede.flash_diag[15] = (uint8_t)(save_record_cursor >> 8);
     return true;
 }
 
 // -----------------------------------------------------------------------
 // PIO bus initialisation (memory reads/writes on PIO0)
 // -----------------------------------------------------------------------
-static void msx_pio_bus_init(void)
+// "porta" = base >> 1 das portas de rede, ou REDE_DESLIGADA.
+static void msx_pio_bus_init(uint32_t porta)
 {
     msx_bus.pio = pio0;
     msx_bus.sm_read  = 0;
@@ -549,9 +754,10 @@ static void msx_pio_bus_init(void)
     sm_config_set_out_pins(&cfg_read, PIN_D0, 8);
     sm_config_set_out_shift(&cfg_read, true, false, 32);
     sm_config_set_sideset_pins(&cfg_read, PIN_WAIT);
-    sm_config_set_jmp_pin(&cfg_read, PIN_RD);
+    sm_config_set_jmp_pin(&cfg_read, PIN_SLTSL);
     sm_config_set_clkdiv(&cfg_read, 1.0f);
     pio_sm_init(msx_bus.pio, msx_bus.sm_read, msx_bus.offset_read, &cfg_read);
+    pio_sm_put(msx_bus.pio, msx_bus.sm_read, porta);
 
     pio_sm_config cfg_write = msx_write_captor_program_get_default_config(msx_bus.offset_write);
     sm_config_set_in_pins(&cfg_write, PIN_A0);
@@ -577,51 +783,83 @@ static void msx_pio_bus_init(void)
     pio_sm_set_enabled(msx_bus.pio, msx_bus.sm_write, true);
 }
 
+// Barramento de E/S no PIO1: escritas dos chips de som e da rede
 // -----------------------------------------------------------------------
-// PIO I/O bus initialisation (secondary PSG on PIO1)
-// -----------------------------------------------------------------------
-static void msx_pio_io_bus_init(void)
+static void msx_pio_io_bus_init(uint32_t porta)
 {
-    msx_io_bus.pio_read = pio1;
     msx_io_bus.pio_write = pio1;
-    msx_io_bus.sm_io_read  = 0;
     msx_io_bus.sm_io_write = 1;
 
     if (!msx_io_bus_programs_loaded)
     {
-        msx_io_bus.offset_io_read = pio_add_program(msx_io_bus.pio_read, &msx_io_read_responder_program);
-        msx_io_bus.offset_io_write = pio_add_program(msx_io_bus.pio_write, &msx_io_write_captor_program);
+        msx_io_bus.offset_io_write = pio_add_program(pio1, &msx_io_write_captor_program);
+        msx_io_bus.offset_net_write = pio_add_program(pio1, &msx_net_write_captor_program);
         msx_io_bus_programs_loaded = true;
     }
 
-    pio_sm_set_enabled(msx_io_bus.pio_read, msx_io_bus.sm_io_read, false);
-    pio_sm_set_enabled(msx_io_bus.pio_write, msx_io_bus.sm_io_write, false);
-    pio_sm_clear_fifos(msx_io_bus.pio_read, msx_io_bus.sm_io_read);
-    pio_sm_clear_fifos(msx_io_bus.pio_write, msx_io_bus.sm_io_write);
-    pio_sm_restart(msx_io_bus.pio_read, msx_io_bus.sm_io_read);
-    pio_sm_restart(msx_io_bus.pio_write, msx_io_bus.sm_io_write);
-
-    pio_sm_config cfg_io_read = msx_io_read_responder_program_get_default_config(msx_io_bus.offset_io_read);
-    sm_config_set_in_pins(&cfg_io_read, PIN_A0);
-    sm_config_set_in_shift(&cfg_io_read, false, false, 16);
-    sm_config_set_out_pins(&cfg_io_read, PIN_D0, 8);
-    sm_config_set_out_shift(&cfg_io_read, true, false, 32);
-    sm_config_set_jmp_pin(&cfg_io_read, PIN_RD);
-    sm_config_set_clkdiv(&cfg_io_read, 1.0f);
-    pio_sm_init(msx_io_bus.pio_read, msx_io_bus.sm_io_read, msx_io_bus.offset_io_read, &cfg_io_read);
-
+    pio_sm_set_enabled(pio1, msx_io_bus.sm_io_write, false);
+    pio_sm_restart(pio1, msx_io_bus.sm_io_write);
     pio_sm_config cfg_io_write = msx_io_write_captor_program_get_default_config(msx_io_bus.offset_io_write);
     sm_config_set_in_pins(&cfg_io_write, PIN_A0);
     sm_config_set_in_shift(&cfg_io_write, false, false, 32);
     sm_config_set_fifo_join(&cfg_io_write, PIO_FIFO_JOIN_RX);
     sm_config_set_jmp_pin(&cfg_io_write, PIN_WR);
     sm_config_set_clkdiv(&cfg_io_write, 1.0f);
-    pio_sm_init(msx_io_bus.pio_write, msx_io_bus.sm_io_write, msx_io_bus.offset_io_write, &cfg_io_write);
+    pio_sm_init(pio1, msx_io_bus.sm_io_write, msx_io_bus.offset_io_write, &cfg_io_write);
 
-    pio_sm_set_consecutive_pindirs(msx_io_bus.pio_read, msx_io_bus.sm_io_read, PIN_D0, 8, false);
+    // Sem juntar as FIFOs: Y é carregado pela FIFO TX. Sobram 4 posições, e o
+    // núcleo 0 as esvazia entre dois acessos do MSX.
+    pio_sm_set_enabled(pio1, REDE_SM_ESCRITA, false);
+    pio_sm_restart(pio1, REDE_SM_ESCRITA);
+    pio_sm_config cfg_net = msx_net_write_captor_program_get_default_config(msx_io_bus.offset_net_write);
+    sm_config_set_in_pins(&cfg_net, PIN_A0);
+    sm_config_set_in_shift(&cfg_net, false, false, 32);
+    sm_config_set_out_shift(&cfg_net, true, false, 32);
+    sm_config_set_jmp_pin(&cfg_net, PIN_WR);
+    sm_config_set_clkdiv(&cfg_net, 1.0f);
+    pio_sm_init(pio1, REDE_SM_ESCRITA, msx_io_bus.offset_net_write, &cfg_net);
+    pio_sm_put(pio1, REDE_SM_ESCRITA, porta);
 
-    pio_sm_set_enabled(msx_io_bus.pio_read, msx_io_bus.sm_io_read, true);
-    pio_sm_set_enabled(msx_io_bus.pio_write, msx_io_bus.sm_io_write, true);
+    pio_sm_set_enabled(pio1, msx_io_bus.sm_io_write, true);
+    pio_sm_set_enabled(pio1, REDE_SM_ESCRITA, true);
+}
+
+// /BUSDIR nas leituras das portas de rede. Tem de estar pronto antes que o PIO0
+// possa reconhecer uma delas.
+static void msx_pio_busdir_init(void)
+{
+    // Confere que "irq prev" do PIO0 chega ao PIO2, com as duas máquinas paradas.
+    pio_interrupt_clear(pio2, 4);
+    pio_sm_exec(pio0, 0, 0xC00Cu);      // irq prev set 4
+    busy_wait_us_32(1);
+    if (pio_interrupt_get(pio2, 4))
+        rede.diagnostico |= REDE_DIAG_BUSDIR;
+    pio_interrupt_clear(pio2, 4);
+
+    pio_set_gpio_base(pio2, 16);        // GPIO 37 fica fora da janela 0-31
+    uint offset = pio_add_program(pio2, &msx_busdir_program);
+    pio_sm_config cfg = msx_busdir_program_get_default_config(offset);
+    sm_config_set_in_pins(&cfg, PIN_RD);
+    sm_config_set_set_pins(&cfg, PIN_BUSSDIR, 1);
+    sm_config_set_sideset_pins(&cfg, PIN_BUSSDIR);
+    sm_config_set_clkdiv(&cfg, 1.0f);
+    pio_sm_init(pio2, 0, offset, &cfg);
+    pio_sm_set_pins_with_mask64(pio2, 0, 1ull << PIN_BUSSDIR, 1ull << PIN_BUSSDIR);
+    pio_sm_set_consecutive_pindirs(pio2, 0, PIN_BUSSDIR, 1, false);
+    pio_gpio_init(pio2, PIN_BUSSDIR);
+    pio_sm_set_enabled(pio2, 0, true);
+}
+
+// Base das portas: primeiro byte do campo "offset" do registro de configuração,
+// que o firmware não usa. 0 = padrão; 0xFF = portas desligadas.
+static uint32_t rede_porta_configurada(void)
+{
+    uint8_t base = rom[ROM_NAME_MAX + 1 + sizeof(uint32_t)];
+    if (base == 0xFFu)
+        return REDE_DESLIGADA;
+    if (base == 0u)
+        base = REDE_PORTA_PADRAO;
+    return base >> 1;
 }
 
 // -----------------------------------------------------------------------
@@ -655,13 +893,56 @@ static inline bool __not_in_flash_func(pio_try_get_io_write)(uint16_t *addr_out,
     return true;
 }
 
-static inline bool __not_in_flash_func(pio_try_get_io_read)(uint16_t *addr_out)
+// Prepara a serial do módulo. Chamar depois do áudio, que escolhe o próprio DMA,
+// e antes de ligar o núcleo 1.
+static void esp_serial_iniciar(void)
 {
-    if (pio_sm_is_rx_fifo_empty(msx_io_bus.pio_read, msx_io_bus.sm_io_read))
-        return false;
+    uart_init(ESP_UART, ESP_BAUD);          // também liga os pedidos de DMA
+    gpio_set_function(ESP_PIN_TX, GPIO_FUNC_UART_AUX);
+    gpio_set_function(ESP_PIN_RX, GPIO_FUNC_UART_AUX);
+    gpio_pull_up(ESP_PIN_RX);
 
-    *addr_out = (uint16_t)pio_sm_get(msx_io_bus.pio_read, msx_io_bus.sm_io_read);
-    return true;
+    esp_dma_rx = dma_claim_unused_channel(true);
+    dma_channel_config c = dma_channel_get_default_config((uint)esp_dma_rx);
+    channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
+    channel_config_set_read_increment(&c, false);
+    channel_config_set_write_increment(&c, true);
+    channel_config_set_ring(&c, true, ESP_ANEL_BITS);
+    channel_config_set_dreq(&c, uart_get_dreq(ESP_UART, false));
+    dma_channel_configure((uint)esp_dma_rx, &c, esp_anel, &uart_get_hw(ESP_UART)->dr,
+                          dma_encode_endless_transfer_count(), true);
+
+    esp_dma_tx = dma_claim_unused_channel(true);
+    c = dma_channel_get_default_config((uint)esp_dma_tx);
+    channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
+    channel_config_set_read_increment(&c, true);
+    channel_config_set_write_increment(&c, false);
+    channel_config_set_dreq(&c, uart_get_dreq(ESP_UART, true));
+    dma_channel_configure((uint)esp_dma_tx, &c, &uart_get_hw(ESP_UART)->dr, esp.tx, 0u, false);
+}
+
+// Núcleo 0: aplica as escritas do MSX nas portas de rede.
+static inline void __not_in_flash_func(rede_atender_escritas)(void)
+{
+    while (!pio_sm_is_rx_fifo_empty(pio1, REDE_SM_ESCRITA))
+    {
+        uint32_t v = pio_sm_get(pio1, REDE_SM_ESCRITA);
+        rede_escrever(&rede, (v & 1u) != 0u, (uint8_t)(v >> 16));
+    }
+}
+
+// Núcleo 0: com uma leitura pendente e o MSX parado no /WAIT, diz se ela é de E/S.
+static inline bool __not_in_flash_func(leitura_de_es)(void)
+{
+    return (sio_hw->gpio_in & (1u << PIN_SLTSL)) != 0u;
+}
+
+// Núcleo 0: responde a uma leitura das portas de rede.
+static inline void __not_in_flash_func(rede_responder)(uint16_t porta)
+{
+    rede_atender_escritas();
+    pio_sm_put(msx_bus.pio, msx_bus.sm_read,
+               pio_build_token(true, rede_ler(&rede, (porta & 1u) != 0u)));
 }
 
 static inline int16_t __not_in_flash_func(clamp_i16)(int32_t sample)
@@ -822,7 +1103,7 @@ static void __not_in_flash_func(yama_flash_program)(uint32_t faddr, uint8_t data
         return;
     yama_flash_materialize_page(faddr);
     flash_image[faddr] &= data;  // NOR flash can only change 1 bits to 0.
-    (void)yama_save_append(YAMA_SAVE_TYPE_PAGE, faddr & ~(YAMA_SAVE_PAGE_SIZE - 1u));
+    yama_save_page_changed(faddr & ~(YAMA_SAVE_PAGE_SIZE - 1u));
 }
 
 static void __not_in_flash_func(yama_flash_erase_sector)(uint32_t faddr)
@@ -830,6 +1111,7 @@ static void __not_in_flash_func(yama_flash_erase_sector)(uint32_t faddr)
     if (!flash_image || faddr >= YAMA_FLASH_SIZE)
         return;
     uint32_t sector = yama_flash_sector_start(faddr);
+    yama_save_flush();              // o diário guarda a ordem dos comandos
     memset(flash_image + sector, 0xFF, yama_flash_sector_size(faddr));
     yama_flash_mark_dirty_range(sector, yama_flash_sector_size(faddr));
     (void)yama_save_append(YAMA_SAVE_TYPE_ERASE, sector);
@@ -839,6 +1121,7 @@ static void __not_in_flash_func(yama_flash_erase_chip)(void)
 {
     if (!flash_image)
         return;
+    yama_save_flush();
     memset(flash_image, 0xFF, YAMA_FLASH_SIZE);
     memset(flash_dirty_pages, 0xFF, sizeof(flash_dirty_pages));
     (void)yama_save_append(YAMA_SAVE_TYPE_CHIP_ERASE, 0u);
@@ -853,13 +1136,15 @@ static void __not_in_flash_func(yama_flash_program_buffer)(void)
         yama_flash_materialize_page(flash_buffer_page + index);
         flash_image[flash_buffer_page + index] &= flash_buffer[index];
     }
-    (void)yama_save_append(YAMA_SAVE_TYPE_PAGE, flash_buffer_page & ~(YAMA_SAVE_PAGE_SIZE - 1u));
+    yama_save_page_changed(flash_buffer_page & ~(YAMA_SAVE_PAGE_SIZE - 1u));
 }
 
 static void __not_in_flash_func(yama_flash_write)(uint32_t faddr, uint8_t data)
 {
-    // 0xF0 is the reset command, except where the device expects a data byte.
-    if (data == 0xF0u && flash_state != YAMA_FLASH_PROGRAM && flash_state != YAMA_FLASH_BUFFER_DATA)
+    // 0xF0 cancela um comando, mas não quando é o próprio dado a gravar: na v1.20,
+    // todo bloco ou byte com esse valor era descartado.
+    if (data == 0xF0u && flash_state != YAMA_FLASH_PROGRAM &&
+        flash_state != YAMA_FLASH_BUFFER_DATA)
     {
         flash_state = YAMA_FLASH_READ;
         return;
@@ -1515,13 +1800,10 @@ static inline void __not_in_flash_func(yama_service_psg_io)(void)
         }
     }
 
-    // The secondary PSG is write-only; acknowledge captured I/O reads with a
-    // tri-state token so the bus is never driven.
-    while (pio_try_get_io_read(&io_addr))
-    {
-        pio_sm_put_blocking(msx_io_bus.pio_read, msx_io_bus.sm_io_read,
-                            pio_build_token(false, 0xFFu));
-    }
+    // A cada 4 amostras (181 us) basta para a rede e poupa o núcleo 1.
+    static uint32_t vez;
+    if ((++vez & 3u) == 0u)
+        rede_servico(&rede, &esp);
 }
 
 // -----------------------------------------------------------------------
@@ -1571,7 +1853,7 @@ static void i2s_audio_init(void)
         .data_pin = I2S_DATA_PIN,
         .clock_pin_base = I2S_BCLK_PIN,
         .dma_channel = 0,
-        .pio_sm = 2,  // PIO0 SM2 (SM0/SM1 are the MSX memory bus)
+        .pio_sm = 2,  // PIO1 SM2 (SM1/SM3 capturam escritas de E/S)
     };
     i2s_config.dma_channel = (uint)audio_dma_channel;
 
@@ -1674,9 +1956,7 @@ static void __no_inline_not_in_flash_func(core1_yamanooto_audio)(void)
         }
 
         int16_t *samples = (int16_t *)buffer->buffer->bytes;
-    #if YAMANOOTO_USB_STDIO_DEBUG
         uint32_t render_start_us = time_us_32();
-    #endif
         for (int i = 0; i < SCC_AUDIO_BUFFER_SAMPLES; i++)
         {
             yama_service_psg_io();
@@ -1706,8 +1986,19 @@ static void __no_inline_not_in_flash_func(core1_yamanooto_audio)(void)
             samples[i * 2]     = s;  // left
             samples[i * 2 + 1] = s;  // right
         }
-#if YAMANOOTO_USB_STDIO_DEBUG
         uint32_t render_us = time_us_32() - render_start_us;
+        // Medidas para o comando MEDIDAS: a folga do núcleo 1
+        if (rede.zerar_audio)
+        {
+            rede.zerar_audio = false;
+            rede.audio_max_us = rede.audio_estouros = 0u;
+        }
+        rede.audio_orcamento_us = (SCC_AUDIO_BUFFER_SAMPLES * 1000000u) / SCC_SAMPLE_RATE;
+        if (render_us > rede.audio_max_us)
+            rede.audio_max_us = render_us;
+        if (render_us > rede.audio_orcamento_us)
+            ++rede.audio_estouros;
+#if YAMANOOTO_USB_STDIO_DEBUG
         audio_debug_last_us = render_us;
         if (render_us > audio_debug_max_us)
             audio_debug_max_us = render_us;
@@ -1859,7 +2150,7 @@ static void __not_in_flash_func(yama_wait_for_expanded_bootstrap)(void)
         0xC7                 // RST 0 -> restart
     };
 
-    msx_pio_bus_init();
+    msx_pio_bus_init(REDE_DESLIGADA);   // as portas só ligam depois do reinício
 
     bool restart_detected = false;
     bool init_called = false;
@@ -1945,9 +2236,12 @@ static void __no_inline_not_in_flash_func(yamanooto_run_fmpac)(void)
     // Memory bus (PIO0), I/O bus (PIO1) then audio on core 1. Audio is launched
     // only now, after the bootstrap: an active audio core/DMA perturbs the
     // timing-critical cold-boot expanded-slot handshake.
-    msx_pio_bus_init();
-    msx_pio_io_bus_init();
+    msx_pio_busdir_init();
+    msx_pio_io_bus_init(rede_porta_configurada());
+    msx_pio_bus_init(rede_porta_configurada());
     i2s_audio_init();
+    esp_serial_iniciar();
+    pio_sm_clear_fifos(pio1, msx_io_bus.sm_io_write);   // escritas antigas, da partida
     multicore_launch_core1(core1_yamanooto_audio);
 
     while (true)
@@ -1975,9 +2269,17 @@ static void __no_inline_not_in_flash_func(yamanooto_run_fmpac)(void)
             }
         }
 
+        rede_atender_escritas();
+        yama_save_service(false);
+
         if (!pio_sm_is_rx_fifo_empty(msx_bus.pio, msx_bus.sm_read))
         {
             uint16_t addr = (uint16_t)pio_sm_get(msx_bus.pio, msx_bus.sm_read);
+            if (leitura_de_es())
+            {
+                rede_responder(addr);
+                continue;
+            }
 
             // Drain writes that arrived while waiting
             while (pio_try_get_write(&waddr, &wdata))
@@ -1996,6 +2298,7 @@ static void __no_inline_not_in_flash_func(yamanooto_run_fmpac)(void)
                     fmpac_handle_write(&fmpac, waddr, wdata);
             }
 
+            yama_save_service(true);
             uint8_t data = 0xFFu;
             if (addr == 0xFFFFu)
             {
@@ -2044,7 +2347,11 @@ static void __no_inline_not_in_flash_func(yamanooto_run_simple)(void)
     debug_trace("YAMA plain slot mode (MSX-MUSIC IO only, no FM-PAC BIOS)");
 #endif
 
-    msx_pio_bus_init();
+    // O barramento de memória primeiro; o de E/S logo em seguida, para nenhuma
+    // escrita nas portas de rede se perder no início.
+    msx_pio_busdir_init();
+    msx_pio_bus_init(rede_porta_configurada());
+    msx_pio_io_bus_init(rede_porta_configurada());
 
     yama_init_sound_chips();
 #if !YAMANOOTO_USB_STDIO_DEBUG
@@ -2053,8 +2360,9 @@ static void __no_inline_not_in_flash_func(yamanooto_run_simple)(void)
 #else
     debug_trace("YAMA debug plain mode: PSRAM save support skipped");
 #endif
-    msx_pio_io_bus_init();
     i2s_audio_init();
+    esp_serial_iniciar();
+    pio_sm_clear_fifos(pio1, msx_io_bus.sm_io_write);   // escritas antigas, da partida
     multicore_launch_core1(core1_yamanooto_audio);
     debug_trace("YAMA run_simple (plain slot, MSX-MUSIC IO only) rom_size=%lu",
                 (unsigned long)active_rom_size);
@@ -2066,14 +2374,23 @@ static void __no_inline_not_in_flash_func(yamanooto_run_simple)(void)
         while (pio_try_get_write(&waddr, &wdata))
             yama_mem_write(waddr, wdata);
 
+        rede_atender_escritas();
+        yama_save_service(false);
+
         if (!pio_sm_is_rx_fifo_empty(msx_bus.pio, msx_bus.sm_read))
         {
             uint16_t addr = (uint16_t)pio_sm_get(msx_bus.pio, msx_bus.sm_read);
+            if (leitura_de_es())
+            {
+                rede_responder(addr);
+                continue;
+            }
 
             // Drain writes that arrived while waiting
             while (pio_try_get_write(&waddr, &wdata))
                 yama_mem_write(waddr, wdata);
 
+            yama_save_service(true);
             uint8_t data = yama_mem_read(addr);
             pio_sm_put_blocking(msx_bus.pio, msx_bus.sm_read, pio_build_token(true, data));
         }
