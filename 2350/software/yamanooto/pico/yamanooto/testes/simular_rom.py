@@ -314,7 +314,7 @@ def rede_quedas(lib):
 
 
 def sem_firmware(lib):
-    for nome in ("teste_portas", "teste_rede", "teste_gravar", "teste_religar"):
+    for nome in ("teste_portas", "teste_rede", "teste_gravar", "teste_religar", "teste_blocos"):
         s = MSX(lib, nome, 0, "sem firmware")
         s.rodar(60)
         assert "NAO ENCONTRAD" in s.texto()

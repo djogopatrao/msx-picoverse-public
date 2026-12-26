@@ -2,7 +2,7 @@
 """Compila as ROMs de teste e monta os UF2 com o firmware de rede.
 
 Uso: python3 montar.py --sdcc PASTA [--pc IP]
-Gera em rom_teste/out/ teste_portas, teste_rede, teste_gravar e teste_religar, em .rom e .uf2. --pc é o IP do
+Gera em rom_teste/out/ teste_portas, teste_rede, teste_gravar, teste_religar e teste_blocos, em .rom e .uf2. --pc é o IP do
 computador que roda eco_pc.py; sem ele, a ROM só procura na rede local.
 """
 import argparse
@@ -70,7 +70,7 @@ def main() -> None:
     out = AQUI / "out"
     out.mkdir(exist_ok=True)
     fw = FIRMWARE.read_bytes()
-    for nome in ("teste_portas", "teste_rede", "teste_gravar", "teste_religar"):
+    for nome in ("teste_portas", "teste_rede", "teste_gravar", "teste_religar", "teste_blocos"):
         rom, fim = compilar(nome, a.sdcc, out, a.pc)
         if nome == "teste_religar":
             # Mesmo nome e conteúdo diferente, com as gravações ligadas ao nome.

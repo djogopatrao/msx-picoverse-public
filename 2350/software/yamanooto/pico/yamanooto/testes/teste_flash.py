@@ -114,6 +114,15 @@ static void comandos(void)
             yama_flash_write(0x8000 + p + 31, 0x29);
         }
         for (uint32_t i = 0; i < 256; ++i) CONFERIR(ler(0x8000 + i) == (uint8_t)(i * 31 + salvo), "bloco %u save %d", i, salvo);
+        // Blocos menores que 32, em qualquer posição (a v1.20 os gravava no lugar errado).
+        {
+            uint32_t ini = (uint32_t)salvo % 32u, n = 1u + (uint32_t)salvo / 8u % (32u - ini), a = 0x8400 + (uint32_t)salvo % 64u * 32u;
+            destravar(); yama_flash_write(a + ini, 0x25); yama_flash_write(a + ini, (uint8_t)(n - 1u));
+            for (uint32_t i = 0; i < n; ++i) yama_flash_write(a + ini + i, (uint8_t)(i * 5 + salvo) & 0x7F);
+            yama_flash_write(a + ini + n - 1u, 0x29);
+            for (uint32_t i = 0; i < 32; ++i)
+                CONFERIR(ler(a + i) == (i < ini || i >= ini + n ? 0xFF : ((uint8_t)((i - ini) * 5 + salvo) & 0x7F)), "bloco parcial %u+%u, byte %u", ini, n, i);
+        }
         byte(0x8100 + salvo, (uint8_t)salvo);
         CONFERIR(ler(0x8100 + salvo) == salvo, "byte %d", salvo);
         destravar(); yama_flash_write(0x8000, 0xF0); yama_flash_write(0xAAA, 0xA0); yama_flash_write(0x8200, 0);

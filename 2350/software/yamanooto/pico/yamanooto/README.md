@@ -1,4 +1,4 @@
-# Yamanooto com rede (yamanooto-rede 1.0)
+# Yamanooto com rede (yamanooto-rede 1.1)
 
 Variante do firmware Yamanooto v1.20 do PicoVerse 2350 para jogos de MSX que usam rede. Mantém o
 mapper, o SCC, o PSG duplo e o FM, e acrescenta:
@@ -90,11 +90,18 @@ gcc testes/teste_esp.c -o /tmp/te && /tmp/te
 gcc -pthread testes/teste_rede.c -o /tmp/tr && /tmp/tr
 python3 ../rom_teste/montar.py --sdcc PASTA_DO_SDCC --pc 192.0.2.16
 python3 testes/simular_rom.py          # precisa do pacote Python z80
+python3 testes/simular_blocos.py       # blocos parciais, com o código real da flash (z80)
 python3 testes/gravar_openmsx.py       # precisa do openMSX
 ```
 
 No MSX: grave os UF2 de `../rom_teste/out/`. `teste_rede` e `teste_gravar` precisam do
 `eco_pc.py` rodando num PC da mesma rede, e do IP dele em `--pc`.
+
+## Versões
+
+- **1.1:** gravação em bloco (comando `0x25`) que não começa num múltiplo de 32 ia para o lugar
+  errado, como na v1.20 oficial. `../rom_teste/teste_blocos.c` confere isso no MSX.
+- **1.0:** primeira versão.
 
 ## Licença
 

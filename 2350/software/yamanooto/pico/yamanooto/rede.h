@@ -59,7 +59,7 @@
 
 // Versão deste firmware; a mesma do CMakeLists.txt. Parte do Yamanooto v1.20.
 #define REDE_FIRMWARE_MAIOR  1u
-#define REDE_FIRMWARE_MENOR  0u
+#define REDE_FIRMWARE_MENOR  1u
 
 #define REDE_DIAG_BUSDIR   0x01u    // o sinal PIO0 -> PIO2 do /BUSDIR funciona
 

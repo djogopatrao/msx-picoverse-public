@@ -1131,11 +1131,11 @@ static void __not_in_flash_func(yama_flash_program_buffer)(void)
 {
     if (!flash_image)
         return;
-    for (uint8_t index = 0; index < flash_buffer_count; ++index)
-    {
-        yama_flash_materialize_page(flash_buffer_page + index);
+    // O bloco pode ser menor que 32 e não começar no início da página do buffer. As
+    // posições que o MSX não mandou estão em 0xFF e não mudam nada.
+    yama_flash_materialize_page(flash_buffer_page);
+    for (uint32_t index = 0; index < YAMA_FLASH_BUFFER_SIZE; ++index)
         flash_image[flash_buffer_page + index] &= flash_buffer[index];
-    }
     yama_save_page_changed(flash_buffer_page & ~(YAMA_SAVE_PAGE_SIZE - 1u));
 }
 
