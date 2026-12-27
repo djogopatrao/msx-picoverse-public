@@ -1,0 +1,188 @@
+; MSX PICOVERSE PROJECT
+; (c) 2026 Cristiano Goncalves
+; The Retro Hacker
+;
+; msx_bus.pio - PIO programs for MSX bus interface
+;
+; This work is licensed under a "Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
+; License". https://creativecommons.org/licenses/by-nc-sa/4.0/
+;
+; -----------------------------------------------------------------------
+; Pin mapping (directly from loadrom.h):
+;   GPIO  0-15  = A0..A15   (address bus, always input)
+;   GPIO 16-23  = D0..D7    (data bus, bidirectional)
+;   GPIO 24     = /RD       (active-low read strobe)
+;   GPIO 25     = /WR       (active-low write strobe)
+;   GPIO 26     = /IORQ     (active-low I/O request)
+;   GPIO 27     = /SLTSL    (active-low slot select)
+;   GPIO 28     = /WAIT     (active-low, directly driven by PIO side-set)
+;   GPIO 37     = BUSSDIR
+;   GPIO 47     = PSRAM select
+;
+; -----------------------------------------------------------------------
+; Architecture:
+;
+;   PIO0 SM0 = msx_read_responder (memory reads + network port reads)
+;   PIO0 SM1 = msx_write_captor     (handles memory writes / bank switching)
+;   PIO1 SM1 = msx_io_write_captor  (every I/O write: PSG, OPLL)
+;   PIO1 SM2 = audio_i2s
+;   PIO1 SM3 = msx_net_write_captor (network port writes)
+;   PIO2 SM0 = msx_busdir
+;
+; Read flow:
+;   1. Wait for /SLTSL=0 and /RD=0
+;   2. Assert /WAIT=0 (freeze Z80)
+;   3. Capture A0..A15 and push to RX FIFO
+;   4. Wait for token from CPU in TX FIFO
+;   5. Output data and pin directions
+;   6. Release /WAIT=1, then wait for /RD high
+;   7. Tri-state data bus and loop
+;
+; Write flow:
+;   1. Wait for /SLTSL=0 and /WR=0
+;   2. Snapshot GPIO 0..23 (A0..A15 + D0..D7)
+;   3. Push sample to RX FIFO
+;   4. Wait for /WR high and loop
+;
+
+; ===================================================================
+; msx_read_responder - leituras de memória e das portas de rede
+; ===================================================================
+; Uma só máquina atende os dois tipos porque ambos usam /WAIT e D0-D7, que têm
+; de pertencer a um único PIO. Baseado em msxaudio_read (loadrom.pio), do mesmo
+; projeto. Só baixa o /WAIT depois de reconhecer um ciclo nosso:
+;   /SLTSL = 0                   leitura de memória do cartucho
+;   /IORQ = 0 e A1..A7 == Y      leitura das portas de rede
+; Y vem do primeiro valor na FIFO TX (base >> 1). Um valor acima de 0x7F
+; desliga as portas.
+;
+; RX: A0..A15 (memória) ou A0..A7 (E/S, com lixo nos bits altos). A CPU separa os
+; casos lendo /SLTSL, que continua válido porque o /WAIT congela o ciclo.
+;
+; Numa leitura de E/S, acende o sinal 4 do PIO2 (vizinho "anterior" do PIO0),
+; que aciona o /BUSDIR.
+
+.program msx_read_responder
+.pio_version 1
+.side_set 1
+
+    pull block         side 1     ; Uma vez: porta a reconhecer
+    out y, 32          side 1
+.wrap_target
+top:
+    wait 0 gpio 24     side 1     ; Espera /RD=0
+    jmp pin, chk_io    side 1     ; /SLTSL=1: não é a nossa memória
+    in pins, 16        side 0     ; Baixa o /WAIT e captura A0..A15
+    jmp respond        side 0
+chk_io:
+    mov osr, pins      side 1     ; Copia GPIO0..31
+    out null, 26       side 1     ; Descarta A0..A15, D0..D7, /RD e /WR
+    out x, 1           side 1     ; x = /IORQ
+    jmp !x, chk_port   side 1
+    jmp top            side 1     ; Leitura de outro dispositivo
+chk_port:
+    in pins, 8         side 1     ; Captura A0..A7, ainda sem /WAIT
+    mov osr, isr       side 1
+    out null, 1        side 1     ; Descarta A0
+    out x, 7           side 1     ; x = A1..A7
+    jmp x!=y, top      side 1     ; Não é a nossa porta
+    irq prev set 4     side 0     ; Baixa o /WAIT e avisa o PIO2 (/BUSDIR)
+respond:
+    push block         side 0     ; Entrega o endereço à CPU
+    pull block         side 0     ; Espera o byte
+    out pins, 8        side 0
+    out pindirs, 8     side 0     ; 0xFF = aciona o barramento
+    nop                side 1 [1] ; Solta o /WAIT
+    wait 1 gpio 24     side 1     ; Espera /RD=1
+    mov osr, null      side 1
+    out pindirs, 8     side 1     ; Solta D0..D7
+.wrap
+
+.program msx_write_captor
+
+.wrap_target
+wait_sltsl:
+    wait 0 gpio 27            ; Wait for /SLTSL=0
+    jmp pin wait_sltsl        ; If /WR=1, re-check /SLTSL
+    nop              [2]      ; Let address/data settle
+    mov isr, pins             ; Snapshot GPIOs
+    push block                ; Send (addr+data) to CPU
+    wait 1 gpio 25            ; Wait for /WR=1
+.wrap
+
+; ===================================================================
+; msx_io_write_captor
+; ===================================================================
+; Captures address + data during MSX I/O write cycles (/IORQ + /WR).
+; Used for intercepting writes to mapper ports (FC-FF) and sub-slot
+; register at FFFF.
+;
+; RX FIFO word format:
+;   bits[15:0]  = A0..A15
+;   bits[23:16] = D0..D7
+;
+; No side-set, no out pins needed.
+; FIFO join RX for deep buffering (8 entries).
+
+.program msx_io_write_captor
+
+; jmp_pin must be configured to /WR (GPIO 25) from C code.
+;   /WR=1 (inactive) → jump taken  → re-check /IORQ
+;   /WR=0 (active)   → fall through → capture the write
+
+.wrap_target
+wait_iorq:
+    wait 0 gpio 26           ; Wait for /IORQ=0 (I/O request)
+    jmp pin wait_iorq         ; If /WR=1 (no write), re-check /IORQ
+    nop              [10]    ; Let I/O address + data settle inside /WR low
+    mov isr, pins            ; Snapshot all GPIOs into ISR
+    push block               ; Send (addr+data) to CPU via RX FIFO
+    wait 1 gpio 25           ; Wait for /WR=1 (write cycle ends)
+.wrap
+
+; ===================================================================
+; msx_net_write_captor - escritas nas portas de rede
+; ===================================================================
+; Separada do msx_io_write_captor, que recebe as escritas de todas as portas e
+; pode encher com rajadas do VDP ou do V9990. Baseada em msxaudio_io_write.
+; jmp_pin = /WR. Y é carregado como no msx_read_responder.
+
+.program msx_net_write_captor
+
+    pull block
+    out y, 32
+.wrap_target
+wait_iorq:
+    wait 0 gpio 26            ; Espera /IORQ=0
+    jmp pin, wait_iorq        ; /WR=1: não é escrita
+    in pins, 8                ; A0..A7
+    mov osr, isr
+    out null, 1
+    out x, 7                  ; x = A1..A7
+    jmp x!=y, wait_iorq       ; Outra porta
+    nop              [15]     ; Lê o dado mais tarde, dentro de /WR=0
+    nop              [15]
+    mov isr, pins             ; A0..A15 + D0..D7
+    wait 1 gpio 25            ; Só vale quando /WR sobe
+    push block
+.wrap
+
+; ===================================================================
+; msx_busdir - /BUSDIR nas leituras das portas de rede (PIO2, base 16)
+; ===================================================================
+; O /BUSDIR vira o buffer de dados do MSX em direção à CPU. O pino fica em alta
+; impedância fora das nossas leituras, para não brigar com outro cartucho que o
+; use, como uma placa V9990. Ao soltar, puxa para 1 por um instante, porque o
+; pull-up de algumas máquinas é fraco.
+; in_base = /RD (GPIO 24); set e side-set = /BUSDIR (GPIO 37)
+
+.program msx_busdir
+.side_set 1
+
+.wrap_target
+    wait 1 irq 4       side 1     ; Alta impedância; espera uma leitura nossa
+    set pindirs, 1     side 0     ; Baixa o /BUSDIR
+    wait 1 pin 0       side 0     ; Até /RD=1
+    nop                side 1 [7] ; Puxa para 1 (cerca de 40 ns)
+    set pindirs, 0     side 1     ; Solta
+.wrap

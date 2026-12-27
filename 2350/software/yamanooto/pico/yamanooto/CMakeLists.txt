@@ -55,9 +55,8 @@ add_executable(yamanooto
 
 pico_generate_pio_header(yamanooto ${CMAKE_CURRENT_LIST_DIR}/msx_bus.pio)
 
-# picoverse_uf2.py reconhece este firmware por este nome.
-pico_set_program_name(yamanooto "yamanooto-rede")
-pico_set_program_version(yamanooto "1.2")    # a mesma de rede.h
+pico_set_program_name(yamanooto "yamanooto")
+pico_set_program_version(yamanooto "0.1")
 
 # Modify the below lines to enable/disable output over UART/USB
 pico_enable_stdio_uart(yamanooto 0)
@@ -69,12 +68,11 @@ target_link_libraries(yamanooto
     pico_multicore
     pico_audio_i2s
     hardware_dma
-    hardware_uart
     hardware_flash
     hardware_pio)
 
 target_compile_definitions(yamanooto PRIVATE
-    PICO_AUDIO_I2S_PIO=1
+    PICO_AUDIO_I2S_PIO=0
     YAMANOOTO_USB_STDIO_DEBUG=$<BOOL:${YAMANOOTO_USB_STDIO_DEBUG}>
     YAMANOOTO_FMVOICE_TRACE=0
     PICO_STDIO_USB_CONNECT_WAIT_TIMEOUT_MS=0

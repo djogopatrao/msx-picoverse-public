@@ -13,8 +13,8 @@ from pathlib import Path
 
 AQUI = Path(__file__).resolve().parent
 RAIZ = AQUI.parent
-FIRMWARE = RAIZ / "yamanooto/dist/yamanooto.bin"
-FMPAC = RAIZ.parent / "fmpac/FMPCCMFC.BIN"
+FIRMWARE = RAIZ / "pico/dist/yamanooto.bin"
+FMPAC = RAIZ.parent / "yamanooto/fmpac/FMPCCMFC.BIN"
 PORTA = 23644
 
 

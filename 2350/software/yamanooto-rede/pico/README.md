@@ -9,8 +9,8 @@ mapper, o SCC, o PSG duplo e o FM, e acrescenta:
   uma versão do jogo para a outra;
 - rotinas de som na RAM, para o som não atrasar com a rede ativa.
 
-Só o firmware mudou. A ferramenta `yamanooto.exe` deste repositório ainda embute o firmware
-original; para usar este, monte o UF2 com `dist/yamanooto.bin`, como faz `../rom_teste/montar.py`.
+O firmware original fica em `../../yamanooto`, sem mudanças; o depurador por USB, em `../../yamanooto-debug`.
+A ferramenta `yamanooto.exe` embute o original; para usar este, monte o UF2 com `dist/yamanooto.bin`, como faz `../rom_teste/montar.py`.
 
 Testado num Panasonic FS-A1ST, em Z80 e R800. Outros MSX só em simulação.
 
