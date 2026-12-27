@@ -1,0 +1,31 @@
+=== IRC do firmware, com servidor de verdade ===
+wrong.host.badssl.com, conferindo: tem de recusar
+      5 ms: conectando, motivo 0, numero 0
+    534 ms: desistiu, motivo 4, numero 11
+  OK, recusou
+expired.badssl.com, conferindo: tem de recusar
+      5 ms: conectando, motivo 0, numero 0
+   6791 ms: vai tentar de novo, motivo 3, numero 19
+  OK, recusou
+self-signed.badssl.com, conferindo: tem de recusar
+      5 ms: conectando, motivo 0, numero 0
+    438 ms: vai tentar de novo, motivo 3, numero 19
+  OK, recusou
+O mesmo servidor, sem conferir: tem de abrir (nao e IRC, depois cai)
+  OK, abriu
+irc.libera.chat, com SSL e conferindo o certificado
+      5 ms: conectando, motivo 0, numero 0
+   2939 ms: entrando, motivo 0, numero 0
+  12442 ms: pronto, motivo 0, numero 0
+  mensagens que voltaram: 15 de 15; media 251 ms, maior 291 ms
+  OK
+Entrar de novo, logo depois de sair
+      5 ms: conectando, motivo 0, numero 0
+   2989 ms: entrando, motivo 0, numero 0
+  12249 ms: pronto, motivo 0, numero 0
+  OK
+Falhas do modulo 0, erros de envio 0, perdas 0
+Passos do nucleo 1: 432771; maior 10,78 us; acima de 5 us: 483; de 10 us: 3
+RESULTADO: 6 de 6
+=== FIM ===
+tempo total 78 s

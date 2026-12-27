@@ -25,13 +25,17 @@ void passar(unsigned us) { sim_passar(us); }
 void pausar(unsigned us) { sim_agora += us; }   // os dois núcleos parados
 void rede_ruim(int l, int p, int pc, int w) { sim.latencia_us = l; sim.perder_1_em = p; sim.pc_vivo = pc; sim.estado_wifi = w; }
 void diag(int i, int v) { r.flash_diag[i] = (uint8_t)v; }
+void irc(void) { memset(&s, 0, sizeof s); sim_tcp = tcp; }
+void irc_derrubar(int seg) { derrubar(seg); }
+void irc_recusar(int erro, int motivo) { s.abrir_erro = erro; s.abrir_motivo = motivo; }
+int irc_opcoes(void) { return s.opcoes; }
 int ultimo(char *d) { memcpy(d, sim.ultimo_envio, sim.ultimo_envio_n); return sim.ultimo_envio_n; }
 """
 
 
 def carregar(tmp):
     c, so = Path(tmp) / "r.c", str(Path(tmp) / "r.so")
-    c.write_text(f'#include "{TESTES}/modulo_sim.h"\n{C}')
+    c.write_text(f'#include "{TESTES}/servidor_irc.h"\n{C}')
     subprocess.run(["gcc", "-shared", "-fPIC", "-O2", str(c), "-o", so], check=True)
     return ctypes.CDLL(so)
 
@@ -313,15 +317,37 @@ def rede_quedas(lib):
     print("rede: WiFi atrasado e PC que some e volta, recuperados")
 
 
+def irc(lib):
+    s = MSX(lib, "teste_irc", 3)
+    lib.irc()
+    s.rodar(9000, tem("Voltas:   00001"))
+    s.rodar(30)
+    t = s.texto()
+    print(t)
+    assert t.count("10 de 10") == 3 and "Quedas:   00000" in t and "TUDO CERTO" in t and lib.irc_opcoes() == 12, t
+    lib.irc_derrubar(20)
+    s.rodar(200)
+    assert "vai tentar de novo" in s.texto() and "caiu" in s.texto(), s.texto()
+    s.rodar(9000, tem("Voltas:   00003"))
+    assert "Quedas:   00001" in s.texto(), s.texto()
+
+    s = MSX(lib, "teste_irc", 0)
+    lib.irc()
+    lib.irc_recusar(4, 11)
+    s.rodar(600)
+    assert "desistiu" in s.texto() and "certificado" in s.texto() and "00011" in s.texto(), s.texto()
+    print("irc: entra, conversa, volta da queda e acusa certificado errado")
+
+
 def sem_firmware(lib):
-    for nome in ("teste_portas", "teste_rede", "teste_gravar", "teste_religar", "teste_blocos"):
+    for nome in ("teste_portas", "teste_rede", "teste_gravar", "teste_religar", "teste_blocos", "teste_irc"):
         s = MSX(lib, nome, 0, "sem firmware")
         s.rodar(60)
         assert "NAO ENCONTRAD" in s.texto()
     print("sem o firmware: avisam e param")
 
 
-CENARIOS = (portas, portas_defeitos, rede, gravar, gravar_defeito, religar, rede_perdas, rede_quedas, sem_firmware)
+CENARIOS = (portas, portas_defeitos, rede, gravar, gravar_defeito, religar, rede_perdas, rede_quedas, irc, sem_firmware)
 
 
 def main():

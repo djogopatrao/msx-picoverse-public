@@ -56,10 +56,39 @@
 
 #define REDE_CMD_DIAG_FLASH  0x0Au  // resposta: 16 bytes, ver flash_diag
 #define REDE_CMD_FIRMWARE    0x0Bu  // resposta: versão do firmware, 2 bytes
+#define REDE_CMD_IRC         0x0Cu  // entra num canal de IRC; antes, escrever nos
+                                    // dados: opções (1), porta (2, byte baixo
+                                    // primeiro) e servidor, apelido e canal, com 0
+                                    // entre eles. DESCONECTAR sai
+#define REDE_CMD_IRC_ESTADO  0x0Du  // resposta: 21 bytes, ver rede_irc_estado();
+                                    // firmware sem IRC: 255
+
+// Opções do IRC
+#define REDE_IRC_SSL       0x01u
+#define REDE_IRC_CONFERIR  0x02u    // recusa certificado inválido; exige SSL
+
+// Estado do IRC. O bit REDE_PAR do estado geral equivale a PRONTO.
+enum { REDE_IRC_DESLIGADO, REDE_IRC_CONECTANDO, REDE_IRC_ENTRANDO, REDE_IRC_PRONTO,
+       REDE_IRC_ESPERA,             // caiu ou não conseguiu: tenta de novo sozinho
+       REDE_IRC_ERRO };             // desistiu
+
+// Motivo da última falha. "número" traz o detalhe.
+enum { REDE_IRC_M_NENHUM, REDE_IRC_M_DNS, REDE_IRC_M_CONEXAO, REDE_IRC_M_SSL,
+       REDE_IRC_M_CERTIFICADO, REDE_IRC_M_CAIU, REDE_IRC_M_SEM_RESPOSTA,
+       REDE_IRC_M_RECUSA,           // número: resposta do servidor, como 477
+       REDE_IRC_M_EXPULSO, REDE_IRC_M_MODULO, REDE_IRC_M_PARAMETRO };
+
+// Primeiro byte dos pacotes recebidos no modo IRC; depois, textos com 0 entre eles
+#define REDE_IRC_MENSAGEM  'M'      // de quem, para quem, texto
+#define REDE_IRC_ENTROU    'E'      // quem entrou no canal
+#define REDE_IRC_SAIU      'S'      // quem saiu do canal
+#define REDE_IRC_CAIU      'Q'      // quem saiu do servidor, motivo
+#define REDE_IRC_APELIDO   'N'      // apelido velho, novo
+#define REDE_IRC_AUSENTE   'X'      // destino de uma mensagem que não existe
 
 // Versão deste firmware; a mesma do CMakeLists.txt. Parte do Yamanooto v1.20.
 #define REDE_FIRMWARE_MAIOR  1u
-#define REDE_FIRMWARE_MENOR  1u
+#define REDE_FIRMWARE_MENOR  2u
 
 #define REDE_DIAG_BUSDIR   0x01u    // o sinal PIO0 -> PIO2 do /BUSDIR funciona
 
@@ -67,7 +96,7 @@
 #define REDE_PACOTE_MAX    255u
 #define REDE_POR_PASSO     32u      // bytes movidos por passo do núcleo 1
 
-enum { REDE_MODO_LIVRE, REDE_MODO_ECO, REDE_MODO_REDE };
+enum { REDE_MODO_LIVRE, REDE_MODO_ECO, REDE_MODO_REDE, REDE_MODO_IRC };
 
 typedef struct {
     uint8_t dados[REDE_FILA];
@@ -83,7 +112,7 @@ typedef struct {
     // Só do núcleo 0
     uint32_t rascunho;              // bytes do pacote ainda não enviado
     uint32_t perdas_vistas;
-    uint8_t resposta[20];           // resposta de comando, lida antes da fila
+    uint8_t resposta[24];           // resposta de comando, lida antes da fila
     uint8_t resposta_n, resposta_i;
     uint8_t diagnostico;
     // 0: PSRAM aceita na partida; 1-3: identificação da PSRAM (9Fh); 4-7: palavra
@@ -99,6 +128,7 @@ typedef struct {
     bool modo_novo;
     uint8_t modo_pedido;
     uint8_t par_pedido[8];
+    uint8_t irc_param_n;            // os bytes estão no rascunho, na fila de envio
 
     // Do núcleo 1, lidos pelo núcleo 0
     volatile bool ativo;            // o MSX usou a rede (este, do núcleo 0)
@@ -110,11 +140,15 @@ typedef struct {
     volatile uint32_t audio_max_us, audio_estouros;
     volatile uint32_t audio_orcamento_us;
     volatile bool zerar_audio;      // pedido do núcleo 0
+    volatile uint8_t irc_estado, irc_motivo;
+    volatile uint16_t irc_numero;
+    volatile uint8_t irc_apelido[17];
 
     // Só do núcleo 1
     uint8_t modo;
     uint8_t par[8];
     uint32_t eco_i;
+    uint8_t irc_param[REDE_PACOTE_MAX];
 } rede_t;
 
 static inline uint32_t REDE_NA_RAM(rede_ocupacao)(const rede_fila_t *f)
@@ -186,6 +220,17 @@ static inline void REDE_NA_RAM(rede_medidas)(rede_t *r)
     r->zerar_audio = true;
 }
 
+// 21 bytes: estado, motivo, número (2) e o apelido em uso, com 0 até o fim.
+static inline void REDE_NA_RAM(rede_irc_estado)(rede_t *r)
+{
+    r->resposta[r->resposta_n++] = r->irc_estado;
+    REDE_BARREIRA();
+    r->resposta[r->resposta_n++] = r->irc_motivo;
+    rede_resposta16(r, r->irc_numero);
+    for (uint32_t i = 0; i < 17u; ++i)
+        r->resposta[r->resposta_n++] = r->irc_apelido[i];
+}
+
 static inline void REDE_NA_RAM(rede_comando)(rede_t *r, uint8_t v)
 {
     uint32_t n = r->rascunho;
@@ -211,6 +256,18 @@ static inline void REDE_NA_RAM(rede_comando)(rede_t *r, uint8_t v)
             r->par_pedido[i] = *rede_lugar(&r->envio, r->envio.entrada + 1u + i);
         r->ativo = true;
         rede_pedir(r, true, REDE_MODO_REDE);
+        return;
+    case REDE_CMD_IRC:
+        if (n == 0u || r->rascunho_ruim)
+        {
+            r->rascunho = 0u;
+            r->rascunho_ruim = false;
+            r->erro = true;
+            return;
+        }
+        r->irc_param_n = (uint8_t)n;
+        r->ativo = true;
+        rede_pedir(r, true, REDE_MODO_IRC);
         return;
     case REDE_CMD_DESCONECTAR:
         rede_pedir(r, true, REDE_MODO_LIVRE);
@@ -255,6 +312,8 @@ static inline void REDE_NA_RAM(rede_comando)(rede_t *r, uint8_t v)
     }
     else if (v == REDE_CMD_MEDIDAS)
         rede_medidas(r);
+    else if (v == REDE_CMD_IRC_ESTADO)
+        rede_irc_estado(r);
     else if (v == REDE_CMD_RELOGIO)
     {
         uint32_t t = REDE_AGORA();
@@ -353,6 +412,10 @@ static inline bool REDE_NA_RAM(rede_servico_pedidos)(rede_t *r, bool *mudou)
             for (int i = 0; i < 4; ++i)
                 r->par_ip[i] = r->modo == REDE_MODO_REDE ? r->par[i] : 0u;
             r->par_pronto = r->modo == REDE_MODO_ECO;
+            r->irc_estado = REDE_IRC_DESLIGADO;
+            if (r->modo == REDE_MODO_IRC)
+                for (uint32_t i = 0; i < r->irc_param_n; ++i)
+                    r->irc_param[i] = *rede_lugar(&r->envio, r->envio.entrada + 1u + i);
         }
         r->envio.saida = r->envio.entrada;
         r->eco_i = 0u;

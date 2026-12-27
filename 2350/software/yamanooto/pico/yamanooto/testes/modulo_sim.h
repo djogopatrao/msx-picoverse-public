@@ -21,6 +21,9 @@ static struct {
     unsigned pedidos[256], enviados;
     uint8_t ultimo_envio[300]; unsigned ultimo_envio_n;
 } sim;
+// Conexões TCP: quem testa o IRC atende os pedidos 6 e 13 a 18; false = desconhecido.
+static int (*sim_tcp)(uint8_t f, const uint8_t *p, unsigned tam);
+static uint32_t sim_demora;             // tempo a mais antes da próxima resposta
 static const uint8_t SIM_PC[6] = { 192, 0, 2, 16, 0x5C, 0x5C };
 
 static void sim_por(uint8_t b, uint32_t t)
@@ -31,7 +34,8 @@ static void sim_por(uint8_t b, uint32_t t)
 static void sim_responder(uint8_t f, uint8_t erro, const uint8_t *d, unsigned n)
 {
     uint8_t c[4] = { f, erro, (uint8_t)(n >> 8), (uint8_t)n };
-    uint32_t t = sim.tx_fim + 60;
+    uint32_t t = sim.tx_fim + 60 + sim_demora;
+    sim_demora = 0;
     if (sim.mudo_1_em && rand() % sim.mudo_1_em == 0) return;
     if (sim.lixo_1_em && rand() % sim.lixo_1_em == 0) c[0] ^= 0x40;
     for (unsigned i = 0; i < n + 4; ++i)
@@ -101,7 +105,7 @@ static void sim_enviar(const uint8_t *p, uint32_t n)
             memmove(&sim.pac[0], &sim.pac[1], --sim.pac_n * sizeof sim.pac[0]);
         }
     }
-    else abort();
+    else if (!sim_tcp || !sim_tcp(f, p, tam)) abort();
 }
 static int sim_enviando(void) { return (int32_t)(sim.tx_fim - sim_agora) > 0; }
 static int sim_ler(uint8_t *b)

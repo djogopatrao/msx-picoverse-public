@@ -1,0 +1,16 @@
+# O IRC do firmware com o módulo e o servidor de verdade. Roda só na RAM do Pico.
+cmake_minimum_required(VERSION 3.13)
+set(CMAKE_C_STANDARD 11)
+set(PICO_BOARD pimoroni_pga2350 CACHE STRING "Placa")
+include(pico_sdk_import.cmake)
+project(irc_real C CXX ASM)
+pico_sdk_init()
+
+add_executable(irc_real irc_real.c)
+target_compile_options(irc_real PRIVATE -Wall -Wextra)
+target_compile_definitions(irc_real PRIVATE PICO_STACK_SIZE=0x1000)
+pico_set_binary_type(irc_real no_flash)
+pico_enable_stdio_uart(irc_real 0)
+pico_enable_stdio_usb(irc_real 1)
+target_link_libraries(irc_real pico_stdlib hardware_uart hardware_dma)
+pico_add_extra_outputs(irc_real)

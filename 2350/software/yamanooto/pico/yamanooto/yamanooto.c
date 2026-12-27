@@ -102,6 +102,7 @@ static inline bool __not_in_flash_func(esp_hw_ler)(uint8_t *b)
 #define ESP_HW_ENVIAR(p, n) esp_hw_enviar(p, n)
 #define ESP_HW_ENVIANDO()   esp_hw_enviando()
 #define ESP_HW_LER(b)       esp_hw_ler(b)
+#define REDE_TEXTO          __not_in_flash("rede_textos")
 #include "esp.h"
 static esp_t esp;
 #define REDE_SM_ESCRITA 3u              // PIO1 SM3

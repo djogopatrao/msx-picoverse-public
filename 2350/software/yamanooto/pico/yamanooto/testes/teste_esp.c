@@ -65,7 +65,7 @@ int main(void)
 
     cmd(REDE_CMD_IDENTIFICAR);
     EXIGIR(estado() & REDE_HA_BYTE);
-    EXIGIR(rede_ler(&r, true) == 'P' && rede_ler(&r, true) == 'V' && rede_ler(&r, true) == 'N' && rede_ler(&r, true) == 2);
+    EXIGIR(rede_ler(&r, true) == 'P' && rede_ler(&r, true) == 'V' && rede_ler(&r, true) == 'N' && rede_ler(&r, true) == REDE_VERSAO);
     EXIGIR(!(estado() & REDE_HA_BYTE));
     EXIGIR(esperar(REDE_WIFI, 1500000));
     EXIGIR(!(estado() & REDE_PAR));
